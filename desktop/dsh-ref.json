@@ -1,7 +1,8 @@
 {
-  "ref": "687f282e8625c6b8d11ff58211a90524be2e4317",
-  "tag": "dsh-v0.2.1-rc.2",
-  "upstreamVersion": "0.2.1-rc.2",
+  "ref": "e018ed8b99eca2bef24dcd5299146e4e9ab002c4",
+  "tag": "dsh-v0.4.0-alpha.1",
+  "upstreamVersion": "0.4.0-alpha.1",
   "mode": "release",
-  "note": "跟随 DeepSeek Harness 发版 tag dsh-v0.2.1-rc.2（同名 0.6.3 安装包重构建覆盖，同时带上绑定偏好 UI 与 respawn 先停后启修复）。"
+  "note": "跟随发版 tag dsh-v0.4.0-alpha.1",
+  "updatedBy": "check-upstream"
 }
