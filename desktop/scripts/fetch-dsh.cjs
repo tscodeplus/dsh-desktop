@@ -251,6 +251,34 @@ function main() {
     // upstream "DSH Local Build" brand (the sidebar brand plugin
     // ui-brand-official gates on DSH_CLIENT_BUILD_PROFILE=official). The
     // commit hash is the closure's checkout HEAD — the pinned ref itself.
+    //
+    // macOS Computer Use helper: the official profile also flips the
+    // build:native-cua gate's variant to "release", and upstream then hard
+    // requires an Apple Developer ID identity + keychain
+    // (DSH_CUA_SIGNING_IDENTITY / DSH_CUA_SIGNING_KEYCHAIN) — see
+    // scripts/build-native-cua.ts macSigning(). The engine channel and CI
+    // ship unsigned (engine-updater swaps closure tarballs at runtime, and a
+    // swapped/ad-hoc helper cannot keep a stable Accessibility grant), so no
+    // signing material is present. Opt out of just that native helper via
+    // upstream's own DSH_SKIP_CUA_HELPER_BUILD=1 escape hatch: the gate records
+    // {"variant":"skipped"} and passes. Windows builds its helper unsigned via
+    // `dotnet publish` and is unaffected. When real signing material IS fully
+    // provided, leave the official signed release build to run, and never
+    // override an explicit operator value (upstream validates it).
+    const isMacBuildHost = process.platform === 'darwin';
+    const cuaIdentity = process.env.DSH_CUA_SIGNING_IDENTITY;
+    const cuaKeychain = process.env.DSH_CUA_SIGNING_KEYCHAIN;
+    // Auto-opt-out only for the unsigned default (no signing material at
+    // all, matching upstream's own CI_ARTIFACT_ENVIRONMENT). Complete
+    // identity+keychain runs the official signed release build; a partial
+    // signing attempt is left for upstream's own "supply both together"
+    // validation in macSigning() to reject. An explicit operator
+    // DSH_SKIP_CUA_HELPER_BUILD is never overridden (upstream validates it).
+    const skipMacCuaHelper =
+      isMacBuildHost &&
+      !cuaIdentity &&
+      !cuaKeychain &&
+      process.env.DSH_SKIP_CUA_HELPER_BUILD === undefined;
     const buildEnv = {
       ...process.env,
       DSH_BUILD_CLIENT_PROFILE: 'official',
@@ -258,7 +286,14 @@ function main() {
         cwd: DSH_DIR,
         encoding: 'utf8',
       }).trim(),
+      ...(skipMacCuaHelper ? { DSH_SKIP_CUA_HELPER_BUILD: '1' } : {}),
     };
+    if (skipMacCuaHelper) {
+      console.log(
+        '[fetch-dsh] macOS without DSH_CUA_SIGNING_IDENTITY/KEYCHAIN — '
+          + 'skipping the native Computer Use helper (DSH_SKIP_CUA_HELPER_BUILD=1)',
+      );
+    }
     sh(`${pnpm} run build`, DSH_DIR, buildEnv);
     // The build above regenerates every patched artifact (web dist, built
     // host/client libs), so the LAN patches are (re)applied after each build
