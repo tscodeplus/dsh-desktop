@@ -125,6 +125,34 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "vtag=$VTAG" >> "$GITHUB_OUTPUT"
           echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+      # Create the versioned draft release exactly once, serially, BEFORE the
+      # build matrix. `gh release create --draft` is not idempotent for an
+      # unpublished tag: a draft owns no git tag, so repeated/concurrent creates
+      # silently stack extra empty drafts with the same tag_name (seen on
+      # engine-v0.4.0-rc.1 and engine-v0.4.1-alpha.1). The matrix legs only
+      # upload; publish has a serial check-then-create fallback. Check-then-create
+      # here also makes whole-run reruns safe.
+      - name: Ensure the versioned draft release exists
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VREL_ENGINE: ${{ steps.resolve.outputs.vtag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          REF: ${{ steps.resolve.outputs.ref }}
+          UTAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXISTING=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$VREL_ENGINE\") | .id" | head -1)
+          if [ -n "$EXISTING" ]; then
+            echo "release $VREL_ENGINE already exists (id $EXISTING) — reusing it"
+            exit 0
+          fi
+          echo "creating draft release $VREL_ENGINE"
+          gh release create "$VREL_ENGINE" --draft --target master \
+            --title "DeepSeek Harness Engine ${VERSION}" \
+            --notes "Engine closure for DSH Desktop — upstream ${REF}${UTAG:+ (${UTAG})}. Assets: one dsh-engine-<platform>-<sha12>.tar.gz per platform (win32-x64, darwin-x64, darwin-arm64) plus engine-manifest.json."
 
   build:
     needs: detect
@@ -205,25 +233,17 @@ jobs:
         working-directory: desktop
         env:
           GH_TOKEN: ${{ github.token }}
+          # The draft release is created once by the detect job's
+          # "Ensure the versioned draft release exists" step before this matrix
+          # runs; the legs only upload. Creating it here too used to race across
+          # the three matrix jobs and stack empty draft releases (an unpublished
+          # draft tag does not enforce uniqueness). Uploads stay per-leg and
+          # idempotent via --clobber; a force rebuild reuses the same release.
           VREL_ENGINE: ${{ needs.detect.outputs.vtag }}
-          VERSION: ${{ needs.detect.outputs.version }}
-          REF: ${{ needs.detect.outputs.ref }}
-          UTAG: ${{ needs.detect.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           ls -la dsh-engine-*.tar.gz engine-fragment-*.json
-          # Draft until `publish` merges the manifest: a half-populated release
-          # must not be download-able, and GitHub would otherwise hand the
-          # "Latest" slot to a build that has not published anything yet.
-          # Idempotent: the three matrix jobs race on the create; the loser
-          # gets "already exists" and carries on with its upload. A force
-          # rebuild of the same upstream version reuses the release and
-          # clobbers its assets.
-          gh release create "$VREL_ENGINE" --draft --target master \
-            --title "DeepSeek Harness Engine ${VERSION}" \
-            --notes "Engine closure for DSH Desktop — upstream ${REF}${UTAG:+ (${UTAG})}. Assets: one dsh-engine-<platform>-<sha12>.tar.gz per platform (win32-x64, darwin-x64, darwin-arm64) plus engine-manifest.json." \
-            2>/dev/null || true
           # Release-asset upload is a chunked multipart REST call that can also
           # hiccup; retry rather than losing the 20-minute build.
           for attempt in 1 2 3; do
@@ -277,6 +297,7 @@ jobs:
         run: node scripts/merge-engine-manifest.cjs
       - name: Publish the versioned engine release
         env:
+          REPO: ${{ github.repository }}
           VREL_ENGINE: ${{ needs.detect.outputs.vtag }}
           VERSION: ${{ needs.detect.outputs.version }}
           REF: ${{ needs.detect.outputs.ref }}
@@ -284,12 +305,22 @@ jobs:
         run: |
           set -euo pipefail
           # Per-version release, kept forever. The tarballs are already on it
-          # as a DRAFT uploaded by the build jobs; this step owns the metadata,
-          # the manifest, the cleanup and the un-drafting.
-          gh release create "$VREL_ENGINE" --draft \
-            --title "DeepSeek Harness Engine ${VERSION}" \
-            --notes "Engine closure for DSH Desktop — upstream ${REF}${UTAG:+ (${UTAG})}. Assets: one dsh-engine-<platform>-<sha12>.tar.gz per platform (win32-x64, darwin-x64, darwin-arm64) plus engine-manifest.json. Installed desktop apps pick this build up automatically through the engine channel — no desktop rebuild is required." \
-            --target master 2>/dev/null || true
+          # as a DRAFT uploaded by the build jobs; this step owns the manifest,
+          # the cleanup and the un-drafting. The detect job normally creates the
+          # draft before the matrix; this serial check-then-create is only a
+          # fallback. A blind `gh release create ... || true` would stack another
+          # empty draft here too, because an unpublished draft tag does not
+          # conflict, so look before creating.
+          EXISTING=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$VREL_ENGINE\") | .id" | head -1)
+          if [ -z "$EXISTING" ]; then
+            gh release create "$VREL_ENGINE" --draft \
+              --title "DeepSeek Harness Engine ${VERSION}" \
+              --notes "Engine closure for DSH Desktop — upstream ${REF}${UTAG:+ (${UTAG})}. Assets: one dsh-engine-<platform>-<sha12>.tar.gz per platform (win32-x64, darwin-x64, darwin-arm64) plus engine-manifest.json. Installed desktop apps pick this build up automatically through the engine channel — no desktop rebuild is required." \
+              --target master
+          else
+            echo "release $VREL_ENGINE already exists (id $EXISTING) — reusing it"
+          fi
           # Refuse to publish a manifest whose tarballs are not all on the
           # release: the updater would then 404 mid-update.
           gh release view "$VREL_ENGINE" --json assets -q '.assets[].name' > /tmp/assets.txt

@@ -1,0 +1,97 @@
+# engine-build-watchdog.yml — auto-rerun engine-build when GitHub-hosted macOS
+# arm64 runner capacity/preemption kills a job before any build/test command
+# fails. engine-build.yml has no in-job retry for this: if the runner is never
+# assigned (job cancelled with an empty runner_name) or is reclaimed mid-step
+# ("The operation was canceled", a step is cancelled while no step failed),
+# there is no machine left to retry on. This external workflow_run watchdog
+# reruns the failed jobs (and their skipped dependents, e.g. publish) with
+# `gh run rerun --failed`, capped per run attempt so real failures and manual
+# cancellations are never retried in a loop.
+#
+# It deliberately does NOT checkout or execute any workflow/PR code: it only
+# reads run/job metadata and calls the rerun API. workflow_run runs from the
+# default-branch definition, and the token is scoped to actions:write +
+# contents:read.
+
+name: engine-build-watchdog
+
+on:
+  workflow_run:
+    workflows: ["engine-build"]
+    types: [completed]
+
+permissions:
+  actions: write # gh run rerun
+  contents: read
+
+jobs:
+  rerun-infra-failures:
+    # Only react to failed runs on master. A run a user manually cancelled has
+    # conclusion=cancelled and is intentionally excluded; real build/test
+    # failures are filtered per-job in the decide step.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_branch == 'master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Decide if the failure is retryable runner infrastructure
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          MAX_ATTEMPTS: '3'
+        run: |
+          set -euo pipefail
+          echo "engine-build run $RUN_ID failed on attempt $ATTEMPT (max $MAX_ATTEMPTS)"
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::notice::auto-rerun budget exhausted at attempt $ATTEMPT/$MAX_ATTEMPTS — leaving the run for a human"
+            echo "retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          JOBS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100")
+          JOBS="$JOBS" node -e '
+            const fs = require("fs");
+            const data = JSON.parse(process.env.JOBS || "{}");
+            const jobs = data.jobs || [];
+            let infra = 0, real = 0;
+            const lines = [];
+            for (const j of jobs) {
+              const c = j.conclusion;
+              if (!["failure", "cancelled", "timed_out"].includes(c)) continue;
+              const steps = j.steps || [];
+              const failedStep = steps.some(s => s.conclusion === "failure");
+              const cancelledStep = steps.some(s => s.conclusion === "cancelled");
+              const noRunner = !j.runner_name;
+              let kind;
+              if (failedStep) {
+                kind = "real command failure (a step exited non-zero)";
+                real++;
+              } else if (noRunner || cancelledStep || c === "cancelled" || c === "timed_out") {
+                kind = "runner capacity / preemption (never acquired or cancelled by infrastructure)";
+                infra++;
+              } else {
+                kind = "unclassified failure — conservative, no auto-retry";
+                real++;
+              }
+              lines.push(`- ${j.name}: job=${c} runner=${j.runner_name || "<none>"} failedStep=${failedStep} cancelledStep=${cancelledStep} => ${kind}`);
+            }
+            console.log(lines.join("\n") || "(no failed jobs found)");
+            const retry = infra > 0 && real === 0;
+            console.log(`infra=${infra} real=${real} => auto-rerun=${retry}`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `retry=${retry ? "true" : "false"}\n`);
+          '
+      - name: Rerun failed jobs (runner capacity / preemption)
+        if: steps.decide.outputs.retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          NEXT=$((ATTEMPT + 1))
+          echo "::notice::Auto-rerunning failed jobs of engine-build run $RUN_ID (attempt $ATTEMPT -> $NEXT) — runner capacity/preemption"
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
